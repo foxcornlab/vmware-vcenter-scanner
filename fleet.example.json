@@ -1,4 +1,6 @@
 [
   {"host": "vc-1", "version": "8.0.3.0", "build": 25600417},
-  {"host": "vc-2", "version": "9.1.1.0200"}
+  {"host": "vc-2", "version": "9.1.1.0200"},
+  {"host": "vc-3", "version": "9.1.2", "build": 25946533},
+  {"host": "vc-4", "version": "8.0 U3m"}
 ]

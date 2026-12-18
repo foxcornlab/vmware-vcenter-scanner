@@ -52,6 +52,9 @@ def make_handler(response_body=None, status=200):
             assert "vmdir" not in lowered, "probe touched the directory service"
             assert "administrator" not in lowered, "probe sent credentials"
             assert "password" not in lowered, "probe sent credentials"
+            assert "ldap" not in lowered, "probe sent LDAP traffic"
+            assert "sasl" not in lowered, "probe sent SASL traffic"
+            assert "svcmon" not in lowered, "probe sent credentials"
             if self.path == "/sdk" and response_body is not None:
                 data = response_body.encode("utf-8")
                 self.send_response(status)
@@ -112,17 +115,23 @@ class TestGrade(unittest.TestCase):
         self.assertEqual(verdict, "VULNERABLE")
 
     def test_fixed_by_build_90(self):
-        self.assertEqual(vs.grade((9, 0, 2, 0), 25901331)[0], "FIXED")
+        # 25901331 is 9.0.2.0200: closes 123890, open to 123903.
+        self.assertEqual(vs.grade((9, 0, 2, 0), 25901331)[0], "VULNERABLE")
+        self.assertEqual(vs.grade((9, 0, 2, 0), 25937208)[0], "FIXED")
         self.assertEqual(vs.grade((9, 0, 2, 0), 25629525)[0], "VULNERABLE")
 
     def test_fixed_by_build_91(self):
-        self.assertEqual(vs.grade((9, 1, 1, 0), 25901347)[0], "FIXED")
+        # 25901347 is 9.1.1.0200: closes 123890, open to 123903.
+        self.assertEqual(vs.grade((9, 1, 1, 0), 25901347)[0], "VULNERABLE")
+        self.assertEqual(vs.grade((9, 1, 2, 0), 25946533)[0], "FIXED")
         self.assertEqual(vs.grade((9, 1, 1, 0), 25712839)[0], "VULNERABLE")
         self.assertEqual(vs.grade((9, 1, 0, 0), 25629530)[0], "VULNERABLE")
 
     def test_fixed_by_kb_version(self):
-        self.assertEqual(vs.grade((9, 1, 1, 200))[0], "FIXED")
-        self.assertEqual(vs.grade((9, 0, 2, 200))[0], "FIXED")
+        self.assertEqual(vs.grade((9, 1, 1, 200))[0], "VULNERABLE")
+        self.assertEqual(vs.grade((9, 0, 2, 200))[0], "VULNERABLE")
+        self.assertEqual(vs.grade((9, 0, 2, 300))[0], "FIXED")
+        self.assertEqual(vs.grade((9, 1, 2, 0))[0], "FIXED")
         self.assertEqual(vs.grade((8, 0, 3, 1200))[0], "FIXED")
         self.assertEqual(vs.grade((9, 1, 0, 300))[0], "VULNERABLE")
         self.assertEqual(vs.grade((8, 0, 3, 1000))[0], "VULNERABLE")
@@ -130,8 +139,10 @@ class TestGrade(unittest.TestCase):
     def test_api_version_without_build_is_unknown(self):
         # 8.0.3.0 hides the patch level: U3 through U3m all report it.
         self.assertEqual(vs.grade((8, 0, 3, 0))[0], "UNKNOWN")
-        self.assertEqual(vs.grade((9, 1, 1, 0))[0], "UNKNOWN")
         self.assertEqual(vs.grade((9, 0, 2, 0))[0], "UNKNOWN")
+        # 9.1.1.0 hides 123890's patch level but is plainly below
+        # 9.1.2, so 123903 is decidable: VULNERABLE overall.
+        self.assertEqual(vs.grade((9, 1, 1, 0))[0], "VULNERABLE")
 
     def test_api_version_below_fixed_line_is_vulnerable(self):
         self.assertEqual(vs.grade((9, 1, 0, 0))[0], "VULNERABLE")
@@ -159,6 +170,44 @@ class TestGrade(unittest.TestCase):
 
     def test_no_version(self):
         self.assertEqual(vs.grade(None)[0], "UNKNOWN")
+
+
+class TestPerCve(unittest.TestCase):
+    """The November-patch trap: per-CVE verdicts, never one verdict."""
+
+    def test_november_91_build(self):
+        per = vs.grade_all(vs.parse_version("9.1.1.0200"))
+        self.assertEqual(per["CVE-2026-123890"]["verdict"], "FIXED")
+        self.assertEqual(per["CVE-2026-123903"]["verdict"], "VULNERABLE")
+
+    def test_november_90_build(self):
+        per = vs.grade_all(vs.parse_version("9.0.2.0200"))
+        self.assertEqual(per["CVE-2026-123890"]["verdict"], "FIXED")
+        self.assertEqual(per["CVE-2026-123903"]["verdict"], "VULNERABLE")
+
+    def test_december_floors_close_both(self):
+        for version in ("9.1.2", "9.0.2.0300", "8.0 U3m"):
+            per = vs.grade_all(vs.parse_version(version))
+            self.assertEqual(per["CVE-2026-123890"]["verdict"], "FIXED",
+                             version)
+            self.assertEqual(per["CVE-2026-123903"]["verdict"], "FIXED",
+                             version)
+
+    def test_u3m_build_closes_both(self):
+        per = vs.grade_all((8, 0, 3, 0), 25934264)
+        self.assertEqual(per["CVE-2026-123890"]["verdict"], "FIXED")
+        self.assertEqual(per["CVE-2026-123903"]["verdict"], "FIXED")
+
+    def test_seven_open_to_both(self):
+        per = vs.grade_all((7, 0, 3, 0), 24927011)
+        self.assertEqual(per["CVE-2026-123890"]["verdict"], "VULNERABLE")
+        self.assertEqual(per["CVE-2026-123903"]["verdict"], "VULNERABLE")
+
+    def test_six_presumed_123890_unlisted_123903(self):
+        per = vs.grade_all((6, 7, 0, 0))
+        self.assertEqual(per["CVE-2026-123890"]["verdict"], "VULNERABLE")
+        self.assertEqual(per["CVE-2026-123903"]["verdict"], "UNKNOWN")
+        self.assertEqual(vs.grade((6, 7, 0, 0))[0], "VULNERABLE")
 
 
 class TestParseServiceContent(unittest.TestCase):
@@ -199,10 +248,27 @@ class TestProbeUrl(unittest.TestCase):
             server.shutdown()
         self.assertEqual(result["verdict"], "FIXED")
 
-    def test_fixed_vcenter_91(self):
+    def test_november_91_vcenter_still_open_to_123903(self):
         body = soap_response(version="9.1.1.0", build="25901347",
                              full_name="VMware vCenter Server 9.1.1.0 "
                              "build-25901347")
+        server, base = serve(make_handler(body))
+        try:
+            result = vs.probe_url(base)
+        finally:
+            server.shutdown()
+        self.assertEqual(result["verdict"], "VULNERABLE")
+        self.assertEqual(
+            result["cve_verdicts"]["CVE-2026-123890"]["verdict"], "FIXED")
+        self.assertEqual(
+            result["cve_verdicts"]["CVE-2026-123903"]["verdict"],
+            "VULNERABLE")
+        self.assertEqual(sorted(result["vmdir_ldap"]), ["389", "636"])
+
+    def test_fixed_vcenter_912(self):
+        body = soap_response(version="9.1.2.0", build="25946533",
+                             full_name="VMware vCenter Server 9.1.2.0 "
+                             "build-25946533")
         server, base = serve(make_handler(body))
         try:
             result = vs.probe_url(base)
@@ -330,6 +396,18 @@ class TestLocal(unittest.TestCase):
         # IOC hits override a patched version: breached, not just unpatched.
         self.assertEqual(result["verdict"], "VULNERABLE")
 
+    def test_local_svcmon_ioc(self):
+        vmdird = ("vmdird started\n"
+                  "user svcmon added to Administrators group\n")
+        tmp, root = self._bundle(self.VPXD_FIXED, vmdird)
+        try:
+            result = vs.read_local(str(root))
+        finally:
+            tmp.cleanup()
+        kinds = [hit["kind"] for hit in result["ioc_hits"]]
+        self.assertTrue(any("svcmon" in kind for kind in kinds))
+        self.assertEqual(result["verdict"], "VULNERABLE")
+
     def test_local_webshell_file(self):
         tmp, root = self._bundle(self.VPXD_FIXED, self.VMDIRD_CLEAN,
                                  webshell=True)
@@ -368,7 +446,10 @@ class TestCli(unittest.TestCase):
         self.assertEqual(vs.main(["--version", "8.0.3.0",
                                   "--build", "25600417"]),
                          vs.EXIT_VULNERABLE)
+        # November build: 123890 fixed, 123903 open.
         self.assertEqual(vs.main(["--version", "9.1.1.0200"]),
+                         vs.EXIT_VULNERABLE)
+        self.assertEqual(vs.main(["--version", "9.1.2"]),
                          vs.EXIT_CLEAN)
         self.assertEqual(vs.main(["--version", "8.0.3.0"]),
                          vs.EXIT_UNKNOWN)
@@ -394,9 +475,16 @@ class TestCli(unittest.TestCase):
 
     def test_fixed_table(self):
         table = vs.fixed_table()
-        self.assertEqual(table["cve"], "CVE-2026-123890")
-        self.assertIn("9.1.1.0200", table["fixed"]["vCenter 9.1.x"])
-        self.assertIn("25934264", table["fixed"]["vCenter 8.0"])
+        self.assertIn("9.1.1.0200",
+                      table["cves"]["CVE-2026-123890"]["fixed"]
+                      ["vCenter 9.1.x"])
+        self.assertIn("9.1.2",
+                      table["cves"]["CVE-2026-123903"]["fixed"]
+                      ["vCenter 9.1.x"])
+        self.assertIn("25934264",
+                      table["cves"]["CVE-2026-123903"]["fixed"]
+                      ["vCenter 8.0"])
+        self.assertIn("123903", table["trap"])
 
 
 if __name__ == "__main__":

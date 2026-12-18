@@ -1,42 +1,59 @@
 #!/usr/bin/env python3
-"""Detection-only triage for VMware vCenter CVE-2026-123890.
+"""Detection-only triage for VMware vCenter CVE-2026-123890 and
+CVE-2026-123903, graded per CVE, never as one patched verdict.
 
-Unauthenticated authentication bypass in the VMware Directory Service
-(`vmdir`). An attacker with network access to a vCenter Server can
-abuse the SRP-6a authentication over DCE/RPC on TCP port 2012, disclose
-the shared session key, and walk away with an authenticated session as
-`administrator@vsphere.local` — no password needed. From there the
-attacker runs commands through the `vmdirdbcp` RPC interface and pulls
-files, including the directory database (`data.mdb`) and the STS SAML
-signing keys, which is how the Golden SAML follow-on works.
-CVSS 3.1 9.8 (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H), CWE-288.
-Broadcom patched it 2026-11-19 in VMSA-2026-0009. Mandiant and Google
-Threat Intelligence Group reported the same day that ARMORY CASTLE
-(formerly UNC5221) had been exploiting it as a zero-day since early
-September 2026. CISA added it to KEV on 2026-11-20, due 2026-11-23.
+Two unauthenticated authentication bypasses in the VMware Directory
+Service (`vmdir`), five days apart:
 
-Detection only. This scanner never touches the vulnerable RPC
-interface, never sends SRP traffic, and never logs in. The only thing
-it asks a remote vCenter for is the same `RetrieveServiceContent` call
-any vSphere client makes to learn the product version and build — a
-read-only service description, no credentials, no session. Everything
-else is version-table grading against Broadcom's own build numbers,
-plus reading logs your box already wrote.
+CVE-2026-123890 (VMSA-2026-0009, 2026-11-19): abuse of SRP-6a over
+DCE/RPC on TCP port 2012 discloses the shared session key and gives an
+authenticated session as `administrator@vsphere.local` — no password
+needed. From there the attacker runs commands through the `vmdirdbcp`
+RPC interface and pulls files, including the directory database
+(`data.mdb`) and the STS SAML signing keys, which is how the Golden
+SAML follow-on works. CVSS 3.1 9.8, CWE-288. Mandiant and Google
+Threat Intelligence Group reported ARMORY CASTLE (formerly UNC5221)
+exploiting it as a zero-day since early September 2026. CISA KEV
+2026-11-20, due 2026-11-23.
 
-Fixed releases, per Broadcom VMSA-2026-0009 and KB 326316 (the
-versions-and-build-numbers table, primary sources):
+CVE-2026-123903 (VMSA-2026-0011, 2026-11-24): a failed LDAP SASL/SRP
+bind on TCP 389/636 leaves the claimed identity's access token on the
+connection, so later LDAP operations run as that user. CVSS 3.1 9.8
+(CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H), CWE-287. CISA added
+it to KEV on 2026-12-15, due 2026-12-18, forensic triage required;
+Hive Pro documented in-the-wild exploitation creating a rogue SSO
+admin (`svcmon`) and stealing the STS signing key.
 
-    vCenter 9.1.x  -> 9.1.1.0200  (build 25901347)
-    vCenter 9.0.x  -> 9.0.2.0200  (build 25901331)
-    vCenter 8.0    -> 8.0 U3m     (8.0.3.01200, build 25934264)
-    VCF 5.x        -> 5.2.5 (vCenter 8.0 U3m via async patching, KB 88287)
-    vCenter 7.0    -> no public patch; Broadcom Support, extended support only
-    vCenter 6.5/6.7 -> presume affected, per the Broadcom FAQ
+The trap this update exists for: the November 9.x builds do not close
+both. 9.1.1.0200 and 9.0.2.0200 fix CVE-2026-123890 and stay open to
+CVE-2026-123903. Only 8.0 U3m closes both on one build.
 
-There is no workaround. Patching is the only fix, and patching alone
-is not enough if the box was already hit: stolen STS signing keys
-stay valid after the upgrade, so rotate them and hunt for the
-compromise signs (`--local` checks the ones Mandiant published).
+Detection only. This scanner never touches the vulnerable RPC or LDAP
+interfaces, never sends SRP or bind traffic, and never logs in. The
+only thing it asks a remote vCenter for is the same
+`RetrieveServiceContent` call any vSphere client makes to learn the
+product version and build — a read-only service description, no
+credentials, no session — plus bare TCP connects (no bytes sent) to
+2012, 389 and 636 to report reachability. Everything else is
+version-table grading against Broadcom's own build numbers, plus
+reading logs your box already wrote.
+
+Fixed releases, per Broadcom VMSA-2026-0009 / VMSA-2026-0011 and
+KB 326316 (primary sources):
+
+    line        CVE-2026-123890          CVE-2026-123903
+    9.1.x       9.1.1.0200 (25901347)    9.1.2 (25946533)
+    9.0.x       9.0.2.0200 (25901331)    9.0.2.0300 (25937208)
+    8.0         8.0 U3m (25934264)       8.0 U3m (25934264)
+    VCF 5.x     5.2.5 (8.0 U3m, KB 88287) 5.2.5
+    7.0         no public patch          no public patch
+    6.5/6.7     presume affected (FAQ)   not listed; treat as exposed
+
+Telco Cloud Platform/Infrastructure: KB 463501. There is no
+workaround for either CVE. Patching alone is not enough if the box
+was already hit: stolen STS signing keys stay valid after the
+upgrade, so rotate them and hunt for the compromise signs (`--local`
+checks the published ones).
 """
 
 import argparse
@@ -50,27 +67,48 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
-CVE_MAIN = "CVE-2026-123890"
-CVSS = "9.8"
-CWE = "CWE-288"
-ADVISORY = "VMSA-2026-0009"
-KEV_DUE = "2026-11-23"
+CVE_MAIN = "CVE-2026-123903"
+CVES = ("CVE-2026-123890", "CVE-2026-123903")
 
 EXIT_CLEAN = 0
 EXIT_VULNERABLE = 1
 EXIT_UNKNOWN = 2
 EXIT_USAGE = 3
 
-# (line key, fixed version tuple, fixed build) — Broadcom KB 326316.
-# The version tuple is the KB form: 8.0.3.01200 -> (8, 0, 3, 1200).
-# The API (`RetrieveServiceContent`) reports version "8.0.3.0" and the
-# build separately, so the build is what actually decides the grade.
+# Per-CVE fixed tables: {cve: {line key: (fixed version tuple, fixed
+# build, fixed label)}} — Broadcom VMSA-2026-0009 / VMSA-2026-0011 and
+# KB 326316. The version tuple is the KB form: 8.0.3.01200 ->
+# (8, 0, 3, 1200); 9.1.2 is a release, (9, 1, 2, 0). The API
+# (`RetrieveServiceContent`) reports e.g. "8.0.3.0" / "9.0.2.0" and
+# the build separately, so the build is what actually decides the
+# grade whenever the patch level is hidden.
+# Trap: 9.1.1.0200 / 9.0.2.0200 close 123890 only. 8.0 U3m closes both.
 FIXED = {
-    (9, 1): ((9, 1, 1, 200), 25901347, "9.1.1.0200"),
-    (9, 0): ((9, 0, 2, 200), 25901331, "9.0.2.0200"),
-    (8, 0, 3): ((8, 0, 3, 1200), 25934264, "8.0 U3m (8.0.3.01200)"),
+    "CVE-2026-123890": {
+        (9, 1): ((9, 1, 1, 200), 25901347, "9.1.1.0200"),
+        (9, 0): ((9, 0, 2, 200), 25901331, "9.0.2.0200"),
+        (8, 0, 3): ((8, 0, 3, 1200), 25934264, "8.0 U3m (8.0.3.01200)"),
+    },
+    "CVE-2026-123903": {
+        (9, 1): ((9, 1, 2, 0), 25946533, "9.1.2"),
+        (9, 0): ((9, 0, 2, 300), 25937208, "9.0.2.0300"),
+        (8, 0, 3): ((8, 0, 3, 1200), 25934264, "8.0 U3m (8.0.3.01200)"),
+    },
+}
+
+CVE_META = {
+    "CVE-2026-123890": {
+        "cvss": "9.8", "cwe": "CWE-288", "advisory": "VMSA-2026-0009",
+        "kev_added": "2026-11-20", "kev_due": "2026-11-23",
+        "vector": "SRP-6a over DCE/RPC, TCP 2012",
+    },
+    "CVE-2026-123903": {
+        "cvss": "9.8", "cwe": "CWE-287", "advisory": "VMSA-2026-0011",
+        "kev_added": "2026-12-15", "kev_due": "2026-12-18",
+        "vector": "failed LDAP SASL/SRP bind, TCP 389/636",
+    },
 }
 
 # Release-name aliases people actually type, -> KB version tuple.
@@ -104,6 +142,7 @@ RELEASE_ALIASES = {
 
 SDK_PATH = "/sdk"
 VMDIR_PORT = 2012
+LDAP_PORTS = (389, 636)
 # The port Mandiant's reporting and the Zambia CSA advisory flag as a
 # compromise sign (an unexpected listener). Checking /proc/net/tcp for
 # it is a local read, not a probe.
@@ -145,6 +184,10 @@ IOC_PATTERNS = (
     ("suspect listener port", re.compile(r"\b33992\b")),
     ("unexpected SSO admin account",
      re.compile(r"sps-[A-Za-z0-9_-]+@vsphere\.local")),
+    # Hive Pro's CVE-2026-123903 in-the-wild case: rogue SSO admin
+    # "Service Monitor" (svcmon) added to the Administrators group.
+    ("svcmon rogue SSO admin (CVE-2026-123903 case)",
+     re.compile(r"\bsvcmon\b", re.IGNORECASE)),
 )
 
 # Webshell filenames hunted on disk under --local.
@@ -184,34 +227,41 @@ def parse_version(raw):
     return ver_tuple(token)
 
 
-def fixed_for(version):
+def fixed_for(version, cve):
     """Return (fixed version tuple, fixed build, fixed label) for a line.
 
-    None when the line has no fix in the advisory table at all.
+    None when the line has no fix in that CVE's advisory table at all.
     """
+    table = FIXED[cve]
     if version[:2] in ((9, 1), (9, 0)):
-        return FIXED[version[:2]]
+        return table[version[:2]]
     if version[:3] == (8, 0, 3):
-        return FIXED[(8, 0, 3)]
+        return table[(8, 0, 3)]
     return None
 
 
-def grade(version, build=None):
-    """Grade a parsed version tuple plus optional build number.
+def grade_cve(version, build, cve):
+    """Grade one CVE. Returns (verdict, detail).
 
-    Returns (verdict, detail) with verdict VULNERABLE, FIXED,
-    NOT_APPLICABLE or UNKNOWN. Build numbers only compare inside one
-    release line — 8.0 U2f (build 25624321) outranks 8.0 U3k (25600417)
-    and is still vulnerable, so cross-line build comparison is a trap.
+    Build numbers only compare inside one release line — 8.0 U2f
+    (build 25624321) outranks 8.0 U3k (25600417) and is still
+    vulnerable, so cross-line build comparison is a trap.
     """
     if version is None:
         return "UNKNOWN", "no parseable version"
 
     major = version[0]
     if major <= 6:
-        return "VULNERABLE", (
-            "vCenter 6.x and older: presume affected per the Broadcom "
-            "FAQ; no patch is listed, upgrade to a supported release"
+        if cve == "CVE-2026-123890":
+            return "VULNERABLE", (
+                "vCenter 6.x and older: presume affected per the "
+                "Broadcom FAQ; no patch is listed, upgrade to a "
+                "supported release"
+            )
+        return "UNKNOWN", (
+            "vCenter 6.x is not listed for %s — not the same as safe; "
+            "it is presumed affected by CVE-2026-123890, so upgrade "
+            "regardless" % cve
         )
     if major == 7:
         return "VULNERABLE", (
@@ -221,16 +271,17 @@ def grade(version, build=None):
     if version[:2] == (8, 0) and version[2] in (0, 1, 2):
         return "VULNERABLE", (
             "vCenter 8.0 Update %d: no fix ships on the 8.0.%d line, "
-            "upgrade to 8.0 U3m (8.0.3.01200, build 25934264)"
-            % (version[2], version[2])
+            "upgrade to 8.0 U3m (8.0.3.01200, build 25934264), which "
+            "closes both CVEs" % (version[2], version[2])
         )
 
-    fixed = fixed_for(version)
+    fixed = fixed_for(version, cve)
     if fixed is None:
         return "UNKNOWN", (
-            "version %s is newer than the VMSA-2026-0009 table — check "
-            "it against the advisory, this scanner does not guess about "
-            "releases it has not seen" % fmt_version(version)
+            "version %s is newer than the %s table — check it against "
+            "the advisory, this scanner does not guess about releases "
+            "it has not seen"
+            % (fmt_version(version), CVE_META[cve]["advisory"])
         )
     fixed_ver, fixed_build, fixed_label = fixed
 
@@ -246,7 +297,7 @@ def grade(version, build=None):
         )
 
     if version[3] > 0:
-        # KB-style patch level present, e.g. 9.1.1.0200.
+        # KB-style patch level present, e.g. 9.1.1.0200 / 9.0.2.0300.
         if version >= fixed_ver:
             return "FIXED", (
                 "version %s is at or above the fixed release %s"
@@ -257,14 +308,19 @@ def grade(version, build=None):
             % (fmt_version(version), fixed_label)
         )
 
-    # API-style version (8.0.3.0) with no build: the patch level is
-    # invisible. If the line's fixed release shares the same first
-    # three components, only the build can decide.
+    # No patch level: API-style (8.0.3.0, 9.0.2.0) or a plain release
+    # (9.1.2). When the fixed floor is itself a plain release
+    # (9.1.2 for CVE-2026-123903), reaching that release is enough.
     if version[:3] == fixed_ver[:3]:
+        if fixed_ver[3] == 0:
+            return "FIXED", (
+                "version %s is the fixed release %s"
+                % (fmt_version(version), fixed_label)
+            )
         return "UNKNOWN", (
-            "version %s hides the patch level — 8.0.3.0 could be any "
-            "patch from U3 to U3m; the build number decides, check VAMI "
-            "or vpxd.log" % fmt_version(version)
+            "version %s hides the patch level — it could sit either "
+            "side of %s; the build number decides, check VAMI or "
+            "vpxd.log" % (fmt_version(version), fixed_label)
         )
     if version[:3] > fixed_ver[:3]:
         return "FIXED", (
@@ -275,6 +331,40 @@ def grade(version, build=None):
         "version %s is below the fixed release %s; upgrade"
         % (fmt_version(version), fixed_label)
     )
+
+
+def grade_all(version, build=None):
+    """Per-CVE verdicts: {cve: {"verdict": ..., "detail": ...}}."""
+    out = {}
+    for cve in CVES:
+        verdict, detail = grade_cve(version, build, cve)
+        out[cve] = {"verdict": verdict, "detail": detail}
+    return out
+
+
+def grade(version, build=None):
+    """Overall grade across both CVEs. Returns (verdict, detail).
+
+    VULNERABLE if either CVE is open, else UNKNOWN if either cannot
+    be decided, else FIXED. The detail always carries both per-CVE
+    verdicts — a single patched verdict is exactly the trap the
+    November 9.x builds set (9.1.1.0200 / 9.0.2.0200 close
+    CVE-2026-123890 and stay open to CVE-2026-123903).
+    """
+    per_cve = grade_all(version, build)
+    verdicts = [per_cve[cve]["verdict"] for cve in CVES]
+    if "VULNERABLE" in verdicts:
+        overall = "VULNERABLE"
+    elif "UNKNOWN" in verdicts:
+        overall = "UNKNOWN"
+    else:
+        overall = "FIXED"
+    detail = "; ".join(
+        "%s %s (%s)" % (cve, per_cve[cve]["verdict"],
+                        per_cve[cve]["detail"])
+        for cve in CVES
+    )
+    return overall, detail
 
 
 def _unverified_context():
@@ -292,7 +382,7 @@ def fetch(url, data=None, timeout=10):
     Status None means the connection itself failed; the detail string
     says why. HTTPS uses an unverified context (see above).
     """
-    headers = {"User-Agent": "vcenter-scanner/1.0 (detection-only triage)"}
+    headers = {"User-Agent": "vcenter-scanner/1.1 (detection-only triage)"}
     if data is not None:
         headers["Content-Type"] = "text/xml"
         headers["SOAPAction"] = "urn:vim25/8.0"
@@ -339,27 +429,33 @@ def parse_service_content(body):
     )
 
 
-def check_port_2012(host, timeout=3):
-    """Bare TCP connect to the vmdir RPC port. Sends nothing.
+def check_port(host, port, timeout=3):
+    """Bare TCP connect. Sends nothing — no bytes at all.
 
-    Open means the vulnerable service is reachable from this network
-    position; closed means it is filtered or the box is down. This is
-    a connect check, not an RPC call — no DCE/RPC bytes are sent.
+    Open means the service is reachable from this network position;
+    closed means it is filtered or the box is down. This is a connect
+    check, not an RPC or LDAP call: no DCE/RPC, no SRP, no bind.
     """
     try:
-        sock = socket.create_connection((host, VMDIR_PORT), timeout=timeout)
+        sock = socket.create_connection((host, port), timeout=timeout)
         sock.close()
-        return True, "TCP %d reachable from here (vmdird listens here)" % VMDIR_PORT
+        return True, "TCP %d reachable from here" % port
     except Exception as exc:
-        return False, "TCP %d not reachable (%s)" % (VMDIR_PORT, exc)
+        return False, "TCP %d not reachable (%s)" % (port, exc)
+
+
+def check_port_2012(host, timeout=3):
+    """Bare TCP connect to the vmdir RPC port (CVE-2026-123890)."""
+    return check_port(host, VMDIR_PORT, timeout=timeout)
 
 
 def probe_url(base):
     """Fingerprint a live vCenter and grade it.
 
-    One POST of RetrieveServiceContent to /sdk, plus a bare TCP
-    connect to port 2012. Never sends SRP, DCE/RPC or credentials.
-    Returns a result dict.
+    One POST of RetrieveServiceContent to /sdk, plus bare TCP
+    connects to 2012 (CVE-2026-123890) and 389/636
+    (CVE-2026-123903). Never sends SRP, DCE/RPC, LDAP bind traffic
+    or credentials. Returns a result dict with per-CVE verdicts.
     """
     result = {
         "target": base,
@@ -371,6 +467,8 @@ def probe_url(base):
         "version_source": None,
         "vmdir_2012": None,
         "vmdir_2012_detail": None,
+        "vmdir_ldap": None,
+        "cve_verdicts": None,
         "verdict": "UNKNOWN",
         "detail": "",
     }
@@ -414,9 +512,11 @@ def probe_url(base):
     if api_type == "HostAgent":
         result["verdict"] = "NOT_APPLICABLE"
         result["detail"] = (
-            "this is an ESXi host (%s), not vCenter — ESXi is not "
-            "affected by CVE-2026-123890 and needs no update, per the "
-            "Broadcom FAQ" % (full_name or version or "unknown build")
+            "this is an ESXi host (%s), not vCenter — neither "
+            "CVE-2026-123890 nor CVE-2026-123903 is an ESXi flaw "
+            "(VMSA-2026-0011 lists separate ESX fixes; grade those "
+            "against that advisory, not this scanner)"
+            % (full_name or version or "unknown build")
         )
         return result
     if api_type not in (None, "VirtualCenter"):
@@ -431,6 +531,12 @@ def probe_url(base):
     open_2012, detail_2012 = check_port_2012(host)
     result["vmdir_2012"] = open_2012
     result["vmdir_2012_detail"] = detail_2012
+    result["vmdir_ldap"] = {}
+    for port in LDAP_PORTS:
+        reachable, detail = check_port(host, port)
+        result["vmdir_ldap"][str(port)] = {
+            "reachable": reachable, "detail": detail,
+        }
 
     parsed_version = parse_version(version) if version else None
     build_int = None
@@ -441,12 +547,17 @@ def probe_url(base):
             build_int = None
     verdict, why = grade(parsed_version, build_int)
     result["verdict"] = verdict
+    result["cve_verdicts"] = grade_all(parsed_version, build_int)
     result["detail"] = why
-    if verdict == "VULNERABLE" and not open_2012:
+    ldap_open = any(
+        entry["reachable"] for entry in result["vmdir_ldap"].values()
+    )
+    if verdict == "VULNERABLE" and not open_2012 and not ldap_open:
         result["detail"] += (
-            "; TCP 2012 is not reachable from here, which limits "
-            "exposure from this network position — it does not fix the "
-            "box, anyone on its management network can still reach it"
+            "; TCP 2012/389/636 are not reachable from here, which "
+            "limits exposure from this network position — it does not "
+            "fix the box, anyone on its management network can still "
+            "reach vmdir"
         )
     if verdict == "FIXED" and build is None:
         result["detail"] += (
@@ -567,6 +678,7 @@ def read_local(path):
         "version": None,
         "build": None,
         "version_source": None,
+        "cve_verdicts": None,
         "verdict": "UNKNOWN",
         "detail": "",
         "ioc_hits": [],
@@ -617,6 +729,7 @@ def read_local(path):
     else:
         verdict, why = grade(version, build)
         result["verdict"] = verdict
+        result["cve_verdicts"] = grade_all(version, build)
         result["detail"] = why
 
     if result["ioc_hits"] or result["webshell_files"]:
@@ -680,6 +793,18 @@ def print_result(result, as_json=False):
             "reachable" if result["vmdir_2012"] else "not reachable",
             result["vmdir_2012_detail"],
         ))
+    if result.get("vmdir_ldap"):
+        for port in sorted(result["vmdir_ldap"]):
+            entry = result["vmdir_ldap"][port]
+            print("vmdir LDAP TCP %s: %s — %s" % (
+                port,
+                "reachable" if entry["reachable"] else "not reachable",
+                entry["detail"],
+            ))
+    if result.get("cve_verdicts"):
+        for cve in CVES:
+            entry = result["cve_verdicts"][cve]
+            print("%s: %s — %s" % (cve, entry["verdict"], entry["detail"]))
     if result.get("ioc_hits") is not None:
         if result["ioc_hits"]:
             print("IOC hits: %d" % len(result["ioc_hits"]))
@@ -703,41 +828,73 @@ def print_result(result, as_json=False):
 
 
 def fixed_table():
-    """The advisory table, for --list."""
+    """The per-CVE advisory tables, for --list."""
     return {
-        "cve": CVE_MAIN,
-        "cvss": CVSS,
-        "cwe": CWE,
-        "advisory": ADVISORY,
-        "cisa_kev_due": KEV_DUE,
-        "exploited": "yes, as a zero-day since early September 2026 "
-                     "(Mandiant/GTIG, ARMORY CASTLE)",
-        "fixed": {
-            "vCenter 9.1.x": "9.1.1.0200 (build 25901347)",
-            "vCenter 9.0.x": "9.0.2.0200 (build 25901331)",
-            "vCenter 8.0": "8.0 U3m / 8.0.3.01200 (build 25934264)",
-            "VCF 5.x": "5.2.5 (vCenter 8.0 U3m via async patching, KB 88287)",
+        "cves": {
+            "CVE-2026-123890": {
+                "cvss": "9.8", "cwe": "CWE-288",
+                "advisory": "VMSA-2026-0009 (2026-11-19)",
+                "cisa_kev": "added 2026-11-20, due 2026-11-23",
+                "exploited": "yes, as a zero-day since early September "
+                             "2026 (Mandiant/GTIG, ARMORY CASTLE)",
+                "vector": "SRP-6a over DCE/RPC, TCP 2012",
+                "fixed": {
+                    "vCenter 9.1.x": "9.1.1.0200 (build 25901347)",
+                    "vCenter 9.0.x": "9.0.2.0200 (build 25901331)",
+                    "vCenter 8.0": "8.0 U3m / 8.0.3.01200 "
+                                   "(build 25934264)",
+                    "VCF 5.x": "5.2.5 (vCenter 8.0 U3m via async "
+                               "patching, KB 88287)",
+                },
+            },
+            "CVE-2026-123903": {
+                "cvss": "9.8", "cwe": "CWE-287",
+                "advisory": "VMSA-2026-0011 (2026-11-24)",
+                "cisa_kev": "added 2026-12-15, due 2026-12-18, "
+                            "forensic triage required",
+                "exploited": "yes, in the wild (CISA KEV; Hive Pro "
+                             "documented a rogue svcmon SSO admin and "
+                             "STS key theft)",
+                "vector": "failed LDAP SASL/SRP bind, TCP 389/636",
+                "fixed": {
+                    "vCenter 9.1.x": "9.1.2 (build 25946533)",
+                    "vCenter 9.0.x": "9.0.2.0300 (build 25937208)",
+                    "vCenter 8.0": "8.0 U3m / 8.0.3.01200 "
+                                   "(build 25934264)",
+                    "VCF 5.x": "5.2.5",
+                    "Telco Cloud": "KB 463501",
+                },
+            },
         },
+        "trap": "9.1.1.0200 and 9.0.2.0200 close CVE-2026-123890 "
+                "only and stay open to CVE-2026-123903; only 8.0 U3m "
+                "closes both on one build. Grade per CVE, never as "
+                "one patched verdict.",
         "no_public_patch": {
             "vCenter 7.0": "contact Broadcom Support (extended support)",
-            "vCenter 6.5/6.7": "presume affected (Broadcom FAQ)",
+            "vCenter 6.5/6.7": "presume affected by CVE-2026-123890 "
+                               "(Broadcom FAQ); not listed for "
+                               "CVE-2026-123903, which is not safe",
         },
-        "workaround": "none — patching is the only fix",
+        "workaround": "none for either CVE — patching is the only fix",
         "probe": "POST RetrieveServiceContent to /sdk (unauthenticated, "
-                 "read-only) + bare TCP connect to port 2012",
+                 "read-only) + bare TCP connects to 2012 and 389/636 "
+                 "(no bytes sent, no LDAP bind)",
     }
 
 
 def main(argv=None):
     """Parse args, run one mode, exit 0/1/2/3."""
     parser = argparse.ArgumentParser(
-        description="Detection-only triage for VMware vCenter %s "
-        "(unauthenticated vmdir auth bypass, CVSS 9.8). "
-        "No payloads, no SRP, no exploit traffic." % CVE_MAIN
+        description="Detection-only per-CVE triage for VMware "
+        "vCenter CVE-2026-123890 + CVE-2026-123903 (unauthenticated "
+        "vmdir auth bypasses, both CVSS 9.8, both CISA KEV). "
+        "No payloads, no SRP, no LDAP bind, no exploit traffic."
     )
     parser.add_argument("--version", metavar="VERSION",
                         help='grade a version string, e.g. "8.0.3.0" '
-                        'or "9.1.1.0200" or "8.0 U3m"')
+                        'or "9.1.1.0200" (123890 fixed, 123903 open) '
+                        'or "9.1.2" or "8.0 U3m"')
     parser.add_argument("--build", metavar="BUILD", type=int,
                         help="build number to grade with --version, "
                         "e.g. 25934264")
@@ -781,6 +938,7 @@ def main(argv=None):
             "target": args.version,
             "version": args.version,
             "build": str(args.build) if args.build else None,
+            "cve_verdicts": grade_all(parsed, args.build),
             "verdict": verdict,
             "detail": detail,
         }
@@ -822,6 +980,7 @@ def main(argv=None):
                 "target": host,
                 "version": entry["version"],
                 "build": str(build) if build else None,
+                "cve_verdicts": grade_all(parsed, build),
                 "verdict": verdict,
                 "detail": detail,
             })
