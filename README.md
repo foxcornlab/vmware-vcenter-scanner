@@ -23,6 +23,8 @@ Fixed versions, per the `Broadcom` advisories and `KB 326316` (primary sources).
 
 There is no workaround for either. Patching is the only fix, and the patches are cumulative: the `CVE-2026-123903` floor for your line also carries the `CVE-2026-123890` fix.
 
+Update `1 Jan 2027`, grading unchanged: a third `vCenter` flaw, `CVE-2026-149566` (`CVSS 3.1 7.2`, authenticated `OS` command injection in the `sendmail` workflow, `VMSA-2026-0012` of `17 Dec 2026`), was added to `CISA KEV` on `30 Dec 2026`, due `2 Jan 2027`, forensic triage required. The builds this scanner grades clean for its two `CVE`s, `9.1.2` and `8.0 U3m`, are still vulnerable to `CVE-2026-149566`; never read them as clean overall. Fixed builds for that flaw are `9.1.2.0100` (`9.1.x`), `9.0.2.0400` (`9.0.x`) and `8.0 U3n` (`8.0`, including `VCF 5.x` via asynchronous patching, `KB 344935`), and `Broadcom` lists no workaround. This scanner still grades only the two `vmdir` `9.8`s; patch past its clean floor to the `VMSA-2026-0012` builds.
+
 ## `Usage`
 
 ```bash
